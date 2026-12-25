@@ -1,6 +1,7 @@
 """A stateless Streamable HTTP adapter for the Voice Cloning API."""
 
 import base64
+import ipaddress
 import os
 import re
 from typing import TypedDict
@@ -20,8 +21,14 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 ORIGIN = os.getenv("SITE_URL", "http://127.0.0.1:8000").rstrip("/")
 API = os.getenv("API_URL", "http://127.0.0.1:5080").rstrip("/") + "/api/v1/"
 MAX_AUDIO = 8 * 1024 * 1024
+# 32 MiB is about half an hour of speech in a usual compressed format. Larger recordings belong in the REST upload.
+MAX_TRAINING_AUDIO = 32 * 1024 * 1024
+MAX_TRAINING_BASE64 = 4 * ((MAX_TRAINING_AUDIO + 2) // 3)
+MAX_REQUEST_BODY = 48 * 1024 * 1024
+TRUST_FORWARDED_FOR = os.getenv("TRUST_FORWARDED_FOR", "").lower() in ("1", "true", "yes")
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 CREATE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 server = MCPServer(
     name="ai-voice-cloning",
@@ -29,7 +36,8 @@ server = MCPServer(
     subscriptions=False,
     instructions=(
         "Use only authorized voices. Creating speech spends account tokens. Confirm the text and voice "
-        "with the user before creating a recording. Poll its ID until completed, then download the audio."
+        "with the user before creating a recording. Poll its ID until completed, then download the audio. "
+        "Voice training uses a long authorized recording and the account's training quota; confirm it explicitly."
     ),
 )
 
@@ -51,8 +59,11 @@ class CheckKey:
             return await reject(401, scope, receive, send)
 
         forwarded = {"Authorization": auth[0]}
-        if peer := scope.get("client"):
-            forwarded["X-Forwarded-For"] = peer[0]
+        client_ip = first_valid_address(headers.get("x-forwarded-for")) if TRUST_FORWARDED_FOR else None
+        if client_ip is None and (peer := scope.get("client")):
+            client_ip = first_valid_address(peer[0])
+        if client_ip is not None:
+            forwarded["X-Forwarded-For"] = client_ip
         async with httpx.AsyncClient(
             base_url=API, headers=forwarded, timeout=20, trust_env=False, transport=self.transport
         ) as client:
@@ -70,6 +81,16 @@ class CheckKey:
 async def reject(status: int, scope: Scope, receive: Receive, send: Send):
     headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
     await Response(status_code=status, headers=headers)(scope, receive, send)
+
+
+
+def first_valid_address(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return str(ipaddress.ip_address(value.split(",", 1)[0].strip()))
+    except ValueError:
+        return None
 
 
 def api(ctx: Context) -> httpx.AsyncClient:
@@ -90,11 +111,11 @@ def check(response: httpx.Response):
     raise ToolError(f"Voice API HTTP {status}: {reason}")
 
 
-async def request(ctx: Context, path: str, *, params=None, body=None):
+async def request(ctx: Context, path: str, *, method: str | None = None, params=None, body=None):
     try:
-        response = await api(ctx).request("GET" if body is None else "POST", path, params=params, json=body)
+        response = await api(ctx).request(method or ("GET" if body is None else "POST"), path, params=params, json=body)
         check(response)
-        return response.json()
+        return {} if response.status_code == 204 or not response.content else response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise ToolError("Voice API unavailable. Check the studio before retrying a paid request.") from exc
 
@@ -105,6 +126,18 @@ class Recording(TypedDict):
     language: str
     cost: int
     errorCode: str | None
+
+
+class TrainingInfo(TypedDict, total=False):
+    id: str
+    status: str
+    errorCode: str | None
+    createdAt: str
+
+
+class TrainingState(TypedDict):
+    isAllowed: bool
+    latest: TrainingInfo | None
 
 
 @server.tool(annotations=READ)
@@ -129,6 +162,67 @@ async def list_voices(ctx: Context, language: str | None = None) -> list[dict]:
 async def list_projects(ctx: Context) -> list[dict]:
     """List the account's projects and their IDs."""
     return await request(ctx, "projects")
+
+
+def valid_training_upload(recording_base64: str, filename: str, content_type: str) -> tuple[bytes, str, str]:
+    compact = "".join(recording_base64.split())
+    if len(compact) > MAX_TRAINING_BASE64:
+        raise ToolError("Training audio exceeds 32 MiB. Use the multipart REST endpoint for a larger recording.")
+    try:
+        audio = base64.b64decode(compact, validate=True)
+    except ValueError as exc:
+        raise ToolError("recording_base64 is not valid base64.") from exc
+    if not audio or len(audio) > MAX_TRAINING_AUDIO:
+        raise ToolError("Training audio must be between 1 byte and 32 MiB.")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", filename):
+        raise ToolError("Use a simple file name with letters, numbers, dots, underscores or hyphens.")
+    if not re.fullmatch(r"audio/[a-z0-9.+-]{1,50}", content_type):
+        raise ToolError("Use an audio/* content type.")
+    return audio, filename, content_type
+
+
+@server.tool(annotations=CREATE)
+async def start_voice_training(
+    ctx: Context,
+    voice_id: UUID,
+    recording_base64: str,
+    consent_confirmed: bool,
+    filename: str = "recording.mp3",
+    content_type: str = "audio/mpeg",
+) -> TrainingInfo:
+    """
+    Queue voice training with a base64 recording of 5–30 minutes, up to 32 MiB. Uses the account's training quota.
+    Set consent_confirmed only when the user explicitly confirmed the right to use this voice.
+    Do not retry automatically.
+    """
+    if consent_confirmed is not True:
+        raise ToolError("Explicit consent is required before training a voice.")
+    audio, safe_name, mime = valid_training_upload(recording_base64, filename, content_type.lower())
+    path = f"voices/{voice_id}/training"
+    try:
+        response = await api(ctx).post(
+            path,
+            data={"consentConfirmed": "true"},
+            files={"recording": (safe_name, audio, mime)},
+            timeout=120,
+        )
+        check(response)
+        return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ToolError("Voice API unavailable. Check the studio before retrying training.") from exc
+
+
+@server.tool(annotations=READ)
+async def get_voice_training(ctx: Context, voice_id: UUID) -> TrainingState:
+    """Get whether training is allowed and the latest training status for one voice."""
+    return await request(ctx, f"voices/{voice_id}/training")
+
+
+@server.tool(annotations=CANCEL)
+async def cancel_voice_training(ctx: Context, voice_id: UUID) -> dict[str, bool]:
+    """Cancel the unfinished training of one voice and stop its rented GPU when it already started."""
+    await request(ctx, f"voices/{voice_id}/training", method="DELETE")
+    return {"cancelled": True}
 
 
 @server.tool(annotations=CREATE)
@@ -181,7 +275,7 @@ def make_app(transport: httpx.AsyncBaseTransport | None = None):
         streamable_http_path="/api/mcp",
         stateless_http=True,
         json_response=True,
-        max_request_body_size=128 * 1024,
+        max_request_body_size=MAX_REQUEST_BODY,
         transport_security=TransportSecuritySettings(allowed_hosts=[urlsplit(ORIGIN).netloc], allowed_origins=[ORIGIN]),
     )
     app.add_middleware(CheckKey, transport=transport)

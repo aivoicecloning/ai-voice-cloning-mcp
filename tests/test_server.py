@@ -5,6 +5,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+import server
 from server import ORIGIN, make_app
 
 KEY = "Bearer avc_" + "a" * 64
@@ -30,6 +31,18 @@ async def app_client():
             if request.headers["authorization"] not in (KEY, OTHER):
                 return httpx.Response(401)
             return httpx.Response(200, json={"canCreate": True})
+        if path.endswith("/training"):
+            if request.method == "POST":
+                return httpx.Response(202, json={"id": "01a2ad04-14b9-7140-a54e-3bff240dafeb", "status": "queued"})
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            return httpx.Response(
+                200,
+                json={
+                    "isAllowed": True,
+                    "latest": {"id": "01a2ad04-14b9-7140-a54e-3bff240dafeb", "status": "queued", "errorCode": None},
+                },
+            )
         if path.endswith("voices"):
             owner = "mine" if request.headers["authorization"] == KEY else "theirs"
             return httpx.Response(200, json=[{"name": owner}])
@@ -88,6 +101,9 @@ async def test_handshake_and_tool_schemas(app_client):
         "create_speech",
         "get_speech",
         "download_audio",
+        "start_voice_training",
+        "get_voice_training",
+        "cancel_voice_training",
     }
     assert tools["create_speech"]["annotations"]["readOnlyHint"] is False
     for tool in tools.values():
@@ -95,10 +111,10 @@ async def test_handshake_and_tool_schemas(app_client):
         assert "key" not in tool["inputSchema"]["properties"]
 
 
-async def call(client, name, arguments, key=KEY):
+async def call(client, name, arguments, key=KEY, extra_headers=None):
     response = await client.post(
         "/api/mcp",
-        headers={**HEADERS, "Authorization": key, "Cookie": "session=private"},
+        headers={**HEADERS, "Authorization": key, "Cookie": "session=private", **(extra_headers or {})},
         json={**REQUEST, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
     )
     assert response.status_code == 200
@@ -116,6 +132,12 @@ async def test_keys_are_isolated_for_concurrent_calls_and_cookies_never_forwarde
     assert any(req.url.params.get("language") == "en" for req in calls)
 
 
+async def test_trusted_client_ip_is_forwarded_to_backend_rate_limits(app_client, monkeypatch):
+    client, calls = app_client
+    monkeypatch.setattr(server, "TRUST_FORWARDED_FOR", True)
+    await call(client, "list_voices", {}, extra_headers={"X-Forwarded-For": "198.51.100.8, 203.0.113.9"})
+    assert any(req.headers.get("x-forwarded-for") == "198.51.100.8" for req in calls)
+
 async def test_errors_and_audio(app_client):
     client, calls = app_client
     voice_id = str(uuid4())
@@ -131,6 +153,54 @@ async def test_errors_and_audio(app_client):
     assert audio["type"] == "audio" and audio["mimeType"] == "audio/mpeg"
     assert base64.b64decode(audio["data"]) == b"audio bytes"
     assert (await call(client, "download_audio", {"recording_id": "../keys"}))["isError"]
+
+
+async def test_voice_training_tools_send_multipart_audio_and_cancel(app_client):
+    client, calls = app_client
+    voice_id = str(uuid4())
+    audio = b"training audio"
+    started = await call(
+        client,
+        "start_voice_training",
+        {
+            "voice_id": voice_id,
+            "recording_base64": base64.b64encode(audio).decode(),
+            "consent_confirmed": True,
+            "filename": "long-sample.mp3",
+        },
+    )
+    assert not started.get("isError")
+    assert started["structuredContent"]["status"] == "queued"
+    upload = next(req for req in calls if req.method == "POST" and req.url.path.endswith("/training"))
+    assert audio in upload.content
+    assert b'name="consentConfirmed"' in upload.content and b"true" in upload.content
+    assert b"long-sample.mp3" in upload.content
+
+    state = await call(client, "get_voice_training", {"voice_id": voice_id})
+    assert state["structuredContent"]["latest"]["status"] == "queued"
+    cancelled = await call(client, "cancel_voice_training", {"voice_id": voice_id})
+    assert cancelled["structuredContent"]["cancelled"] is True
+    assert any(req.method == "DELETE" and req.url.path.endswith("/training") for req in calls)
+
+
+async def test_training_requires_consent_valid_base64_and_the_size_limit(app_client, monkeypatch):
+    client, calls = app_client
+    voice_id = str(uuid4())
+    before = sum(req.method == "POST" and req.url.path.endswith("/training") for req in calls)
+    for arguments in (
+        {"voice_id": voice_id, "recording_base64": base64.b64encode(b"audio").decode(), "consent_confirmed": False},
+        {"voice_id": voice_id, "recording_base64": "not base64!", "consent_confirmed": True},
+    ):
+        result = await call(client, "start_voice_training", arguments)
+        assert result["isError"]
+    monkeypatch.setattr("server.MAX_TRAINING_BASE64", 4)
+    result = await call(
+        client,
+        "start_voice_training",
+        {"voice_id": voice_id, "recording_base64": base64.b64encode(b"audio").decode(), "consent_confirmed": True},
+    )
+    assert result["isError"] and "32 MiB" in str(result)
+    assert sum(req.method == "POST" and req.url.path.endswith("/training") for req in calls) == before
 
 
 async def test_large_audio_is_left_for_rest_instead_of_returning_a_partial_file(app_client, monkeypatch):
